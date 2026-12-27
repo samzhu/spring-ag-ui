@@ -1,0 +1,64 @@
+def packageProperties = new Properties()
+rootProject.file('../../gradle.properties').withInputStream { packageProperties.load(it) }
+def aguiGroup = packageProperties.getProperty('aguiGroup')
+def aguiVersion = packageProperties.getProperty('aguiVersion')
+def springBootVersion = packageProperties.getProperty('springBootVersion')
+def useComposite = gradle.startParameter.projectProperties['useComposite'] == 'true'
+
+allprojects {
+	repositories {
+		if (!useComposite) {
+			maven {
+				url = rootProject.file('../../build/repository')
+				metadataSources {
+					mavenPom()
+					ignoreGradleMetadataRedirection()
+				}
+			}
+		}
+		mavenCentral {
+			content { excludeGroup aguiGroup }
+		}
+	}
+}
+
+subprojects {
+	apply plugin: 'java'
+	java {
+		toolchain {
+			languageVersion = JavaLanguageVersion.of(25)
+		}
+	}
+}
+
+project(':core-consumer') {
+	dependencies {
+		implementation("${aguiGroup}:agui:${aguiVersion}")
+	}
+}
+
+project(':starter-consumer') {
+	apply plugin: 'application'
+	dependencies {
+		if (useComposite) {
+			implementation platform("org.springframework.boot:spring-boot-dependencies:${springBootVersion}")
+			implementation("${aguiGroup}:agui:${aguiVersion}") {
+				capabilities { requireCapability("${aguiGroup}:agui-mvc-starter") }
+			}
+		} else {
+			implementation("${aguiGroup}:agui-mvc-starter:${aguiVersion}")
+		}
+	}
+	application {
+		mainClass = 'consumer.starter.ExternalConsumer'
+	}
+	tasks.named('run') {
+		dependsOn ':core-consumer:compileJava'
+	}
+	configurations.runtimeClasspath.incoming.afterResolve {
+		def springAi = configurations.runtimeClasspath.resolvedConfiguration.resolvedArtifacts.findAll {
+			it.moduleVersion.id.group == 'org.springframework.ai'
+		}
+		if (springAi) throw new GradleException("Spring AI 不應進入 runtime dependency，實際解析到 ${springAi*.moduleVersion*.id}")
+	}
+}

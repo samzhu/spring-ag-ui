@@ -1,0 +1,330 @@
+import groovy.xml.XmlParser
+import org.gradle.api.tasks.options.Option
+
+plugins {
+	id 'java-library'
+	id 'maven-publish'
+}
+
+group = providers.gradleProperty('aguiGroup').get()
+version = providers.gradleProperty('aguiVersion').get()
+
+java {
+	withSourcesJar()
+	withJavadocJar()
+	toolchain {
+		languageVersion = JavaLanguageVersion.of(25)
+	}
+	registerFeature('mvcStarter') {
+		usingSourceSet(sourceSets.create('mvcStarter'))
+		capability(group.toString(), "${project.name}-mvc-starter", version.toString())
+	}
+}
+
+repositories {
+	mavenCentral()
+}
+
+sourceSets {
+	test {
+		java.srcDir('src/demo/java')
+		resources.srcDir('src/demo/resources')
+		compileClasspath += sourceSets.mvcStarter.output
+		runtimeClasspath += sourceSets.mvcStarter.output
+	}
+}
+
+def springAiVersion = providers.gradleProperty('springAiVersion').get()
+def springBootVersion = providers.gradleProperty('springBootVersion').get()
+
+dependencies {
+	mvcStarterApi platform("org.springframework.boot:spring-boot-dependencies:${springBootVersion}")
+	mvcStarterAnnotationProcessor platform("org.springframework.boot:spring-boot-dependencies:${springBootVersion}")
+	mvcStarterCompileOnly platform("org.springframework.ai:spring-ai-bom:${springAiVersion}")
+	testImplementation platform("org.springframework.boot:spring-boot-dependencies:${springBootVersion}")
+	testImplementation platform("org.springframework.ai:spring-ai-bom:${springAiVersion}")
+	mvcStarterApi project()
+	mvcStarterApi 'org.springframework.boot:spring-boot-starter-web'
+	mvcStarterApi 'io.micrometer:micrometer-observation'
+	mvcStarterImplementation 'org.slf4j:slf4j-api'
+	mvcStarterCompileOnly 'org.springframework.ai:spring-ai-client-chat'
+	mvcStarterCompileOnly 'jakarta.servlet:jakarta.servlet-api'
+	mvcStarterImplementation 'tools.jackson.core:jackson-databind'
+	mvcStarterAnnotationProcessor 'org.springframework.boot:spring-boot-configuration-processor'
+
+	testImplementation 'org.springframework.boot:spring-boot-starter-test'
+	testImplementation 'org.springframework.boot:spring-boot-starter-web'
+	testImplementation 'io.micrometer:micrometer-core'
+	testImplementation 'org.springframework.ai:spring-ai-client-chat'
+	testImplementation 'org.springframework.ai:spring-ai-openai'
+	testImplementation 'jakarta.servlet:jakarta.servlet-api'
+	testImplementation 'tools.jackson.core:jackson-databind'
+	testImplementation('com.networknt:json-schema-validator') {
+		version { strictly '2.0.1' }
+	}
+	testImplementation 'com.fasterxml.jackson.core:jackson-databind:2.20.1'
+	testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+
+}
+
+tasks.named('test') {
+	useJUnitPlatform {
+		excludeTags 'openai-live'
+	}
+}
+
+tasks.register('openAiLiveTest', Test) {
+	group = 'verification'
+	description = '使用本機 OpenAI 轉送端執行選用的真實 OpenAI HTTP 測試。'
+	testClassesDirs = sourceSets.test.output.classesDirs
+	classpath = sourceSets.test.runtimeClasspath
+	useJUnitPlatform {
+		includeTags 'openai-live'
+	}
+	filter { includeTestsMatching 'io.github.samzhu.agui.AguiOpenAiHttpRecordingTests' }
+	maxParallelForks = 1
+	systemProperty 'agui.openai.mode', providers.environmentVariable('AGUI_OPENAI_DRY_RUN').map { it == 'true' ? 'dry-run' : 'live' }.getOrElse('live')
+	systemProperty 'agui.openai.record-proxy-url', providers.environmentVariable('AGUI_OPENAI_RECORD_PROXY_URL').orNull ?: ''
+	outputs.upToDateWhen { false }
+	outputs.cacheIf { false }
+}
+
+tasks.register('mvcStarterSourcesJar', Jar) {
+	archiveBaseName = 'agui-mvc-starter'
+	archiveClassifier = 'sources'
+	from sourceSets.mvcStarter.allSource
+}
+
+tasks.register('mvcStarterJavadocJar', Jar) {
+	archiveBaseName = 'agui-mvc-starter'
+	archiveClassifier = 'javadoc'
+	dependsOn tasks.named('mvcStarterJavadoc')
+	from tasks.named('mvcStarterJavadoc')
+}
+
+['jar', 'sourcesJar', 'mvcStarterJar', 'mvcStarterSourcesJar'].each { taskName ->
+	tasks.named(taskName, Jar) {
+		from('LICENSE') {
+			into 'META-INF'
+		}
+	}
+}
+
+publishing {
+	repositories {
+		maven {
+			name = 'localBuild'
+			url = layout.buildDirectory.dir('repository')
+		}
+	}
+	publications {
+		mavenJava(MavenPublication) {
+			from components.java
+			artifactId = 'agui'
+			pom.withXml {
+				asNode().children().removeAll { it instanceof Node && it.name() == 'dependencyManagement' }
+			}
+		}
+		mvcStarter(MavenPublication) {
+			pom.packaging = 'jar'
+			groupId = project.group.toString()
+			artifactId = 'agui-mvc-starter'
+			version = project.version.toString()
+			artifact(tasks.named('mvcStarterJar')) {
+				classifier = null
+			}
+			artifact tasks.named('mvcStarterSourcesJar')
+			artifact tasks.named('mvcStarterJavadocJar')
+			pom.withXml {
+				def root = asNode()
+				root.children().removeAll { it instanceof Node && it.name() == 'dependencyManagement' }
+				def dependencyManagement = root.appendNode('dependencyManagement').appendNode('dependencies')
+				def bootBom = dependencyManagement.appendNode('dependency')
+				bootBom.appendNode('groupId', 'org.springframework.boot')
+				bootBom.appendNode('artifactId', 'spring-boot-dependencies')
+				bootBom.appendNode('version', springBootVersion)
+				bootBom.appendNode('type', 'pom')
+				bootBom.appendNode('scope', 'import')
+				def dependencies = root.appendNode('dependencies')
+				def appendDependency = { declaredDependency, scope ->
+					if (declaredDependency.group == 'org.springframework.ai' || declaredDependency.name.endsWith('-bom')
+							|| declaredDependency.name == 'spring-boot-dependencies') return
+					def pomDependency = dependencies.appendNode('dependency')
+					pomDependency.appendNode('groupId', declaredDependency.group)
+					pomDependency.appendNode('artifactId', declaredDependency instanceof ProjectDependency ? 'agui' : declaredDependency.name)
+					if (declaredDependency instanceof ProjectDependency) pomDependency.appendNode('version', declaredDependency.version)
+					if (scope) pomDependency.appendNode('scope', scope)
+				}
+				configurations.mvcStarterApi.dependencies.each { appendDependency(it, null) }
+				configurations.mvcStarterImplementation.dependencies.each { appendDependency(it, 'runtime') }
+			}
+		}
+	}
+}
+
+components.java.withVariantsFromConfiguration(configurations.mvcStarterApiElements) {
+	skip()
+}
+components.java.withVariantsFromConfiguration(configurations.mvcStarterRuntimeElements) {
+	skip()
+}
+
+abstract class PublishedDemoTask extends Exec {
+	private String demoArgs = ''
+
+	@Option(option = 'args', description = 'Arguments to pass to the demo application.')
+	void setDemoArgs(String value) {
+		demoArgs = value
+	}
+
+	@Input
+	String getDemoArgs() {
+		demoArgs
+	}
+}
+
+tasks.register('runDemo', PublishedDemoTask) {
+	def windows = System.getProperty('os.name').toLowerCase(Locale.ROOT).contains('windows')
+	def wrapper = layout.projectDirectory.file(windows ? 'gradlew.bat' : 'gradlew').asFile
+	workingDir = layout.projectDirectory.asFile
+	doFirst {
+		def childArgs = [wrapper.absolutePath, '-p', 'src/demo', '--no-daemon', 'run']
+		if (demoArgs) childArgs << "--args=${demoArgs}"
+		if (windows) {
+			def command = "call \"${wrapper.absolutePath}\" -p src/demo --no-daemon run"
+			if (demoArgs) command += " --args=\"${demoArgs}\""
+			commandLine 'cmd.exe', '/d', '/c', command
+		} else {
+			commandLine childArgs
+		}
+	}
+	group = 'application'
+	description = '從本機 Maven repository 的套件啟動獨立 MVC SSE 範例。'
+	dependsOn tasks.named('publishAllPublicationsToLocalBuildRepository')
+}
+
+def packageGroup = project.group.toString()
+def packageVersion = project.version.toString()
+def packageRepository = layout.buildDirectory.dir("repository/${packageGroup.replace('.', '/')}").get().asFile
+
+tasks.register('verifyMavenPublications') {
+	group = 'verification'
+	description = '檢查兩份一般 Maven 座標、POM 依賴和來源與 Javadoc JAR。'
+	dependsOn tasks.named('publishAllPublicationsToLocalBuildRepository')
+	doLast {
+		def core = new File(packageRepository, "agui/${packageVersion}")
+		def starter = new File(packageRepository, "agui-mvc-starter/${packageVersion}")
+		[core, starter].each { if (!it.isDirectory()) throw new GradleException("Maven repository 目錄不存在：${it}") }
+		def publishedVersion = { directory, artifactId, classifier, extension ->
+			if (!packageVersion.endsWith('-SNAPSHOT')) return packageVersion
+			def metadata = new XmlParser(false, false).parse(new File(directory, 'maven-metadata.xml'))
+			def version = metadata.versioning.snapshotVersions.snapshotVersion.find {
+				it.extension.text() == extension && (classifier ? it.classifier.text() == classifier : !it.classifier)
+			}?.value?.text()
+			if (!version) throw new GradleException("Maven snapshot metadata 缺少 ${artifactId} ${classifier ?: ''} ${extension}")
+			version
+		}
+		def coreVersion = publishedVersion(core, 'agui', null, 'pom')
+		def starterVersion = publishedVersion(starter, 'agui-mvc-starter', null, 'pom')
+		def corePom = new XmlParser(false, false).parse(new File(core, "agui-${coreVersion}.pom"))
+		def starterPom = new XmlParser(false, false).parse(new File(starter, "agui-mvc-starter-${starterVersion}.pom"))
+		def coreDependencies = corePom.dependencies.dependency.collect { "${it.groupId.text()}:${it.artifactId.text()}" }
+		def starterDependencies = starterPom.dependencies.dependency.collect { "${it.groupId.text()}:${it.artifactId.text()}" } as Set
+		def expectedStarterDependencies = ["${packageGroup}:agui", 'org.springframework.boot:spring-boot-starter-web', 'io.micrometer:micrometer-observation', 'tools.jackson.core:jackson-databind', 'org.slf4j:slf4j-api'] as Set
+		def runtimeDependencies = starterPom.dependencies.dependency.findAll { it.scope?.text() == 'runtime' }
+			.collect { "${it.groupId.text()}:${it.artifactId.text()}" } as Set
+		if (coreDependencies || corePom.dependencyManagement || corePom.toString().contains('springframework') || corePom.toString().contains('spring-ai')) {
+			throw new GradleException("core POM 不得宣告 Spring dependency：${coreDependencies}")
+		}
+		if (starterPom.packaging && starterPom.packaging.text() != 'jar' || starterDependencies != expectedStarterDependencies
+				|| runtimeDependencies != ['tools.jackson.core:jackson-databind', 'org.slf4j:slf4j-api'] as Set || starterPom.toString().contains('spring-ai')) {
+			throw new GradleException("starter POM 座標或 dependency 不符合預期：${starterDependencies}")
+		}
+		[[directory: core, artifactId: 'agui', version: coreVersion], [directory: starter, artifactId: 'agui-mvc-starter', version: starterVersion]].each { artifactInfo ->
+			[null, 'sources', 'javadoc'].each { classifier ->
+				def name = "${artifactInfo.artifactId}-${artifactInfo.version}${classifier ? '-' + classifier : ''}.jar"
+				def artifact = new File(artifactInfo.directory, name)
+				if (!artifact.isFile()) throw new GradleException("找不到已發布產物 ${name}")
+				if (classifier == null || classifier == 'sources') {
+					def licensePath = 'META-INF/LICENSE'
+					def licenseBytes = layout.projectDirectory.file('LICENSE').asFile.bytes
+					new java.util.zip.ZipFile(artifact).withCloseable { zip ->
+						def matchingEntries = zip.entries().findAll { it.name == licensePath }
+						if (matchingEntries.size() != 1) {
+							throw new GradleException("${name} 的 ${licensePath} entry 數量應為 1，實際為 ${matchingEntries.size()}")
+						}
+						def packagedLicense = zip.getInputStream(matchingEntries.first()).withCloseable { it.bytes }
+						if (!java.util.Arrays.equals(licenseBytes, packagedLicense)) {
+							throw new GradleException("${name} 的 ${licensePath} 內容與根目錄 LICENSE 不同")
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+tasks.register('verifyExternalConsumer', Exec) {
+	group = 'verification'
+	description = '以獨立 Maven POM consumer 編譯核心並啟動 starter app 執行 HTTP POST。'
+	dependsOn tasks.named('publishAllPublicationsToLocalBuildRepository')
+	workingDir = layout.projectDirectory.asFile
+	def windows = System.getProperty('os.name').toLowerCase(Locale.ROOT).contains('windows')
+	def wrapper = layout.projectDirectory.file(windows ? 'gradlew.bat' : 'gradlew').asFile
+	if (windows) {
+		commandLine 'cmd.exe', '/d', '/c', "call \"${wrapper.absolutePath}\" -p src/consumer-check --no-daemon :core-consumer:compileJava :starter-consumer:run"
+	} else {
+		commandLine wrapper.absolutePath, '-p', 'src/consumer-check', '--no-daemon', ':core-consumer:compileJava', ':starter-consumer:run'
+	}
+}
+
+tasks.register('verifyCompositeConsumer', Exec) {
+	mustRunAfter tasks.named('verifyJarBoundaries'), tasks.named('verifyMavenPublications'), tasks.named('verifyExternalConsumer')
+	group = 'verification'
+	description = '以獨立 Gradle composite consumer 驗證 feature capability 和 HTTP POST。'
+	workingDir = layout.projectDirectory.asFile
+	def windows = System.getProperty('os.name').toLowerCase(Locale.ROOT).contains('windows')
+	def wrapper = layout.projectDirectory.file(windows ? 'gradlew.bat' : 'gradlew').asFile
+	if (windows) {
+		commandLine 'cmd.exe', '/d', '/c', "call \"${wrapper.absolutePath}\" -p src/consumer-check --no-daemon -PuseComposite=true :core-consumer:compileJava :starter-consumer:run"
+	} else {
+		commandLine wrapper.absolutePath, '-p', 'src/consumer-check', '--no-daemon', '-PuseComposite=true', ':core-consumer:compileJava', ':starter-consumer:run'
+	}
+}
+
+tasks.register('verifyJarBoundaries') {
+	group = 'verification'
+	description = '確認核心與 MVC starter JAR 的套件、schema 和 Boot metadata 邊界。'
+	dependsOn tasks.named('jar'), tasks.named('mvcStarterJar')
+	doLast {
+		def coreJar = tasks.named('jar').get().archiveFile.get().asFile
+		def starterJar = tasks.named('mvcStarterJar').get().archiveFile.get().asFile
+		def entries = { file ->
+			new java.util.zip.ZipFile(file).withCloseable { zip -> zip.entries().collect { it.name } as Set }
+		}
+		def coreEntries = entries(coreJar)
+		def starterEntries = entries(starterJar)
+		def coreClassFiles = coreEntries.findAll { it.endsWith('.class') }
+		def starterClassFiles = starterEntries.findAll { it.endsWith('.class') }
+		def starterClassRoots = ['io/github/samzhu/agui/autoconfigure/', 'io/github/samzhu/agui/mvc/', 'io/github/samzhu/agui/springai/', 'io/github/samzhu/agui/wire/']
+		def misplacedCore = coreClassFiles.findAll { !it.startsWith('io/github/samzhu/agui/core/') || it.endsWith('Tests.class') }
+		def misplacedStarter = starterClassFiles.findAll { !starterClassRoots.any { root -> it.startsWith(root) } || it.endsWith('Tests.class') }
+		def requiredStarterResources = ['ag-ui/schema-1.0.json', 'META-INF/spring/org.springframework.boot.autoconfigure.AutoConfiguration.imports', 'META-INF/spring-configuration-metadata.json'] as Set
+		if (misplacedCore || !coreEntries.contains('io/github/samzhu/agui/core/RunProducer.class')) {
+			throw new GradleException("核心 JAR 類別邊界錯誤：${misplacedCore}")
+		}
+		def archiveContent = { path ->
+			new java.util.zip.ZipFile(starterJar).withCloseable { zip -> zip.getInputStream(zip.getEntry(path)).bytes }
+		}
+		def schemaPath = 'ag-ui/schema-1.0.json'
+		def sourceSchema = layout.projectDirectory.file('src/mvcStarter/resources/' + schemaPath).asFile.bytes
+		def packagedSchema = starterEntries.contains(schemaPath) ? archiveContent(schemaPath) : []
+		def metadata = starterEntries.contains('META-INF/spring-configuration-metadata.json') ? new String(archiveContent('META-INF/spring-configuration-metadata.json'), 'UTF-8') : ''
+		def hasProperties = metadata.contains('agui.sse.heartbeat-interval') && metadata.contains('agui.sse.timeout')
+		if (misplacedStarter || !starterEntries.containsAll(requiredStarterResources) || !java.util.Arrays.equals(sourceSchema, packagedSchema) || !hasProperties) {
+			throw new GradleException("MVC starter JAR 邊界錯誤；缺少：${requiredStarterResources - starterEntries}；錯置類別：${misplacedStarter}")
+		}
+	}
+}
+
+check.dependsOn tasks.named('verifyJarBoundaries'), tasks.named('verifyMavenPublications'), tasks.named('verifyExternalConsumer'), tasks.named('verifyCompositeConsumer')

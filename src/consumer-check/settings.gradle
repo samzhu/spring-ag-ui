@@ -1,0 +1,6 @@
+rootProject.name = 'agui-external-consumer-check'
+include 'core-consumer', 'starter-consumer'
+
+if (gradle.startParameter.projectProperties['useComposite'] == 'true') {
+	includeBuild('../..')
+}

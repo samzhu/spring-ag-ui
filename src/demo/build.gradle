@@ -1,0 +1,42 @@
+plugins {
+	id 'application'
+}
+
+def packageProperties = new Properties()
+file('../../gradle.properties').withInputStream { packageProperties.load(it) }
+def aguiGroup = packageProperties.getProperty('aguiGroup')
+def aguiVersion = packageProperties.getProperty('aguiVersion')
+
+repositories {
+	maven {
+		url = uri('../../build/repository')
+		metadataSources {
+			mavenPom()
+			ignoreGradleMetadataRedirection()
+		}
+	}
+	mavenCentral {
+		content { excludeGroup aguiGroup }
+	}
+}
+
+sourceSets {
+	main {
+		java.setSrcDirs(['java'])
+		resources.setSrcDirs(['resources'])
+	}
+}
+
+java {
+	toolchain {
+		languageVersion = JavaLanguageVersion.of(25)
+	}
+}
+
+dependencies {
+	implementation("${aguiGroup}:agui-mvc-starter:${aguiVersion}")
+}
+
+application {
+	mainClass = 'io.github.samzhu.agui.AguiApplication'
+}
